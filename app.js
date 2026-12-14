@@ -12,7 +12,6 @@ import {
   getOpenedDesignation,
   getOutboundTransportDefault,
   getSignatoryAutoLink,
-  lookupFranchiseCommissionRate,
   openedByOptions,
   salesGivenByOptions,
 } from "./model.mjs?v=feasibility-category-mix-v44-20261112";
@@ -1145,26 +1144,11 @@ function applyChange(target) {
     render();
     return;
   }
-  if (path === "project.gpShareOverride" && selectedValue !== null && selectedValue !== "" && String(state.data.project.frOwn).toUpperCase() === "FR") {
-    try {
-      const share = Number(selectedValue) > 1 ? Number(selectedValue) / 100 : Number(selectedValue);
-      lookupFranchiseCommissionRate(share, state.data.reference.franchiseCommissionTable);
-    } catch (error) {
-      state.status = { kind: "error", message: error.message };
-      render();
-      return;
-    }
-  }
-  if (path === "project.frOwn" && String(selectedValue).toUpperCase() === "FR") {
-    try {
-      const currentShare = state.data.project.gpShareOverride ?? state.data.reference.autoGpShareFr;
-      const share = Number(currentShare) > 1 ? Number(currentShare) / 100 : Number(currentShare);
-      lookupFranchiseCommissionRate(share, state.data.reference.franchiseCommissionTable);
-    } catch (error) {
-      state.status = { kind: "error", message: error.message };
-      render();
-      return;
-    }
+  if (path === "project.gpShareOverride" && selectedValue !== null && selectedValue !== ""
+    && (!Number.isFinite(selectedValue) || selectedValue < 0 || selectedValue > 1)) {
+    state.status = { kind: "error", message: "Manual GP Share must be between 0% and 100%." };
+    render();
+    return;
   }
   setPath(state.data, path, selectedValue);
   if (FEASIBILITY_RATIO_PATHS.has(path)) captureManualFeasibilityEntry();
