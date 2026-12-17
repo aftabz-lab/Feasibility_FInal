@@ -697,7 +697,7 @@ export async function downloadValuesOnlyWorkbook(data, model, assets = []) {
   // browser as a non-user-initiated action.
   const saveHandlePromise = beginLaptopSave(fileName);
   const workbook = await buildValuesOnlyWorkbook(data, model, assets);
-  const buffer = await workbook.xlsx.writeBuffer();
+  const buffer = compactValuesWorkbookRows(await workbook.xlsx.writeBuffer());
   const blob = new Blob([buffer], { type: XLSX_MIME });
   return {
     method: await saveBlobToLaptop(blob, fileName, saveHandlePromise),
@@ -2042,6 +2042,316 @@ function patchWorksheetFooter(zip, path, exportedAt) {
  * This does NOT change any dashboard rule, worksheet formula, validation,
  * conditional formatting, named range, drawing, or other workbook rule.
  */
+// Compact the finished reports, after every template-coordinate patch. Keep
+// formula cells, zeroes, merged labels and the approval picture; a styled but
+// otherwise empty row is removable. Both download formats use the same pass.
+function compactValuesWorkbookRows(buffer) {
+  const cfbApi = getCfbApi();
+  const zip = cfbApi.read(asUint8Array(buffer), { type: "array" });
+  compactBlankReportRows(zip);
+  return cfbApi.write(zip, { type: "array", fileType: "zip", compression: true });
+}
+
+function reportCells(xml) {
+  return xml.match(/<c\b[^>]*\/>|<c\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/c>/gi) || [];
+}
+
+function reportCellParts(address) {
+  const match = String(address).match(/^(\$?)([A-Z]{1,3})(\$?)([1-9]\d*)$/i);
+  return match && cellColumnIndex(match[2]) <= 16384
+    ? { column: match[2], columnFixed: match[1], rowFixed: match[3], row: Number(match[4]) }
+    : null;
+}
+
+function reportColumnName(number) {
+  let letters = "";
+  while (number > 0) {
+    number--;
+    letters = String.fromCharCode(65 + number % 26) + letters;
+    number = Math.floor(number / 26);
+  }
+  return letters;
+}
+
+function compactedRow(plan, row) {
+  // Number of removed rows at or before this boundary (also works past the
+  // original used range, e.g. for saved selections or comment anchors).
+  let low = 0;
+  let high = plan.rows.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (plan.rows[middle] <= row) low = middle + 1;
+    else high = middle;
+  }
+  return Math.max(1, row - low);
+}
+
+function compactedRange(reference, plan) {
+  const ends = reference.split(":");
+  const first = reportCellParts(ends[0]);
+  const last = reportCellParts(ends[1] || ends[0]);
+  const rowOnly = !first && ends.length === 2 && ends.every((end) => /^\$?[1-9]\d*$/.test(end));
+  if ((!first || !last) && !rowOnly) return reference;
+  let start = first ? first.row : Number(ends[0].replace("$", ""));
+  let end = last ? last.row : Number(ends[1].replace("$", ""));
+  const reversed = start > end;
+  if (reversed) [start, end] = [end, start];
+  while (start <= end && plan.removed.has(start)) start++;
+  while (end >= start && plan.removed.has(end)) end--;
+  if (start > end) return "";
+  const numbers = reversed ? [end, start] : [start, end];
+  const format = (part, number, original) => part
+    ? `${part.columnFixed}${part.column}${part.rowFixed}${compactedRow(plan, number)}`
+    : `${original.startsWith("$") ? "$" : ""}${compactedRow(plan, number)}`;
+  const a = format(first, numbers[0], ends[0]);
+  return ends.length === 1 ? a : `${a}:${format(last, numbers[1], ends[1])}`;
+}
+
+// Visit real A1 references only, leaving string literals, named rules,
+// functions, external-workbook links and 3-D sheet references unchanged.
+function mapReportFormulaReferences(formula, visit) {
+  const reference = /(^|[^A-Z0-9_.\]!'\[])(?:(('(?:[^']|'')+'|(?:\[[^\]]+\])?[A-Z_\\][A-Z0-9_.\\]*(?::[A-Z_\\][A-Z0-9_.\\]*)?)!))?(\$?[A-Z]{1,3}\$?[1-9]\d*(?::\$?[A-Z]{1,3}\$?[1-9]\d*)?|\$?[1-9]\d*:\$?[1-9]\d*)(?![A-Z0-9_.!\]])/gi;
+  const transform = (text) => text.replace(reference, (match, prefix, qualified, sheet, address, offset) => {
+    if (/^\s*\(/.test(text.slice(offset + match.length))) return match;
+    if (sheet && (sheet.includes("[") || (!sheet.startsWith("'") && sheet.includes(":")))) return match;
+    const target = sheet ? sheet.replace(/^'|'$/g, "").replace(/''/g, "'") : "";
+    return prefix + visit(address, target, qualified || "");
+  });
+  return String(formula).split(/("(?:[^"]|"")*")/g)
+    .map((part, index) => index % 2 ? part : transform(part)).join("");
+}
+
+function expandReportSharedFormulas(xml) {
+  const masters = new Map();
+  for (const cell of reportCells(xml)) {
+    const formula = cell.match(/<f\b[^>]*>[\s\S]*?<\/f>/i)?.[0];
+    if (!formula || xmlAttribute(formula, "t") !== "shared") continue;
+    const body = formula.replace(/^<f\b[^>]*>|<\/f>$/gi, "");
+    if (body) masters.set(xmlAttribute(formula, "si"), { address: reportCellParts(xmlAttribute(cell, "r")), body });
+  }
+  return xml.replace(/<c\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/c>/gi, (cell) => {
+    const formula = cell.match(/<f\b[^>]*(?:\/>|>[\s\S]*?<\/f>)/i)?.[0];
+    if (!formula || xmlAttribute(formula, "t") !== "shared") return cell;
+    const master = masters.get(xmlAttribute(formula, "si"));
+    if (!master?.address) throw new Error("The report contains an incomplete shared Excel formula.");
+    const address = reportCellParts(xmlAttribute(cell, "r"));
+    const rowOffset = address.row - master.address.row;
+    const columnOffset = cellColumnIndex(address.column) - cellColumnIndex(master.address.column);
+    const body = mapReportFormulaReferences(decodeXmlEntities(master.body), (ref, sheet, qualifier) => {
+      const translated = ref.split(":").map((end) => {
+        const part = reportCellParts(end);
+        if (!part) return end.startsWith("$") ? end : String(Number(end) + rowOffset);
+        const column = cellColumnIndex(part.column) + (part.columnFixed ? 0 : columnOffset);
+        const row = part.row + (part.rowFixed ? 0 : rowOffset);
+        return column > 0 && row > 0
+          ? `${part.columnFixed}${reportColumnName(column)}${part.rowFixed}${row}` : "#REF!";
+      }).join(":");
+      return qualifier + translated;
+    });
+    const opening = formula.match(/^<f\b[^>]*(?:\/>|>)/i)[0]
+      .replace(/\s+(?:t|si|ref)="[^"]*"/gi, "").replace(/\/>$/, ">");
+    return cell.replace(formula, `${opening}${encodeXmlText(body)}</f>`);
+  });
+}
+
+function reportRowPlan(zip, path, strings) {
+  const xml = readXmlContent(zipEntry(zip, path));
+  const populated = new Map();
+  const rowHeights = new Map();
+  let lastRow = 0;
+  for (const row of xml.match(/<row\b[^>]*?\/>|<row\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/row>/gi) || []) {
+    const number = Number(xmlAttribute(row, "r"));
+    lastRow = Math.max(lastRow, number);
+    if (xmlAttribute(row, "ht")) rowHeights.set(number, Number(xmlAttribute(row, "ht")));
+    for (const cell of reportCells(row)) {
+      const value = cell.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i)?.[1];
+      const text = (cell.match(/<t\b[^>]*>[\s\S]*?<\/t>/gi) || [])
+        .map((part) => decodeXmlEntities(part.replace(/^<t\b[^>]*>|<\/t>$/gi, ""))).join("");
+      const content = xmlAttribute(cell, "t") === "s" ? strings[Number(value)] || "" : decodeXmlEntities(value || text);
+      if (/<f\b/i.test(cell) || content.trim() !== "") {
+        if (!populated.has(number)) populated.set(number, []);
+        populated.get(number).push(cellColumnIndex(xmlAttribute(cell, "r")));
+      }
+    }
+  }
+  const dimension = xml.match(/<dimension\b[^>]*\/>/i)?.[0] || "";
+  const dimensionEnd = reportCellParts(xmlAttribute(dimension, "ref").split(":").pop());
+  lastRow = Math.max(lastRow, dimensionEnd?.row || 0);
+  const protectedRows = new Set();
+  const protect = (start, end) => {
+    for (let row = start; row <= Math.min(end, lastRow); row++) protectedRows.add(row);
+  };
+  for (const merge of xml.match(/<mergeCell\b[^>]*\/>/gi) || []) {
+    const ends = xmlAttribute(merge, "ref").split(":").map(reportCellParts);
+    const [start, end = start] = ends;
+    if (!start || !end) continue;
+    const left = cellColumnIndex(start.column);
+    const right = cellColumnIndex(end.column);
+    let occupied = false;
+    for (let row = start.row; row <= end.row && !occupied; row++) {
+      occupied = (populated.get(row) || []).some((column) => column >= left && column <= right);
+    }
+    if (occupied) protect(start.row, end.row);
+  }
+  const relPath = drawingRelationshipsPath(path);
+  const drawings = relationshipTargets(zip, relPath, "/drawing");
+  const comments = relationshipTargets(zip, relPath, "/comments");
+  for (const commentPath of comments) {
+    for (const tag of readXmlContent(zipEntry(zip, commentPath)).match(/<comment\b[^>]*>/gi) || []) {
+      const part = reportCellParts(xmlAttribute(tag, "ref"));
+      if (part) protect(part.row, part.row);
+    }
+  }
+  for (const drawingPath of drawings) {
+    const drawing = readXmlContent(zipEntry(zip, drawingPath));
+    for (const anchor of drawing.match(/<(?:\w+:)?(?:twoCellAnchor|oneCellAnchor)\b[^>]*>[\s\S]*?<\/(?:\w+:)?(?:twoCellAnchor|oneCellAnchor)>/gi) || []) {
+      const from = anchor.match(/<(?:\w+:)?from>[\s\S]*?<\/(?:\w+:)?from>/i)?.[0];
+      const to = anchor.match(/<(?:\w+:)?to>[\s\S]*?<\/(?:\w+:)?to>/i)?.[0];
+      const start = Number(from?.match(/<(?:\w+:)?row>(\d+)</i)?.[1]) + 1;
+      if (!Number.isFinite(start)) continue;
+      let end;
+      if (to) {
+        end = Number(to.match(/<(?:\w+:)?row>(\d+)</i)?.[1])
+          + (Number(to.match(/<(?:\w+:)?rowOff>(\d+)</i)?.[1]) > 0 ? 1 : 0);
+      } else {
+        const extent = anchor.match(/<(?:\w+:)?ext\b[^>]*\/>/i)?.[0] || "";
+        let height = (Number(xmlAttribute(extent, "cy")) + Number(from.match(/<(?:\w+:)?rowOff>(\d+)</i)?.[1] || 0)) / 12700;
+        const defaultHeight = Number(xmlAttribute(xml.match(/<sheetFormatPr\b[^>]*\/>/i)?.[0] || "", "defaultRowHeight")) || 15;
+        end = start;
+        while (height > 0 && end <= lastRow) {
+          height -= rowHeights.get(end) || defaultHeight;
+          if (height > 0) end++;
+        }
+      }
+      protect(start, end);
+    }
+  }
+  const rows = [];
+  for (let row = 1; row <= lastRow; row++) {
+    if (!populated.has(row) && !protectedRows.has(row)) rows.push(row);
+  }
+  return { rows, removed: new Set(rows), drawings, comments, relPath };
+}
+
+function compactReportWorksheet(xml, plan) {
+  const rangeList = (value) => value.split(/\s+/).map((ref) => compactedRange(ref, plan)).filter(Boolean).join(" ");
+  // Drop metadata owned solely by deleted empty cells, rather than leave an
+  // invalid empty range in the workbook.
+  xml = xml.replace(/<(mergeCell|hyperlink)\b[^>]*\/>|<(conditionalFormatting|dataValidation|autoFilter|sortState)\b[^>]*>[\s\S]*?<\/\2>/gi, (element) => {
+    const opening = element.match(/^<[^>]*>/)[0];
+    const ref = xmlAttribute(opening, "sqref") || xmlAttribute(opening, "ref");
+    return ref && !rangeList(ref) ? "" : element;
+  });
+  xml = xml.replace(/<row\b[^>]*?\/>|<row\b(?![^>]*\/>)[^>]*>[\s\S]*?<\/row>/gi, (row) => {
+    const number = Number(xmlAttribute(row, "r"));
+    if (plan.removed.has(number)) return "";
+    return row.replace(/^(<row\b[^>]*\br=")\d+("[^>]*>)/i, `$1${compactedRow(plan, number)}$2`)
+      .replace(/(<c\b[^>]*\br=")([A-Z]+)(\d+)(")/gi, (_, before, column, oldRow, after) => `${before}${column}${compactedRow(plan, Number(oldRow))}${after}`);
+  });
+  xml = xml.replace(/<[A-Z][\w:.-]*\b[^>]*>/gi, (tag) => {
+    tag = tag.replace(/\b(ref|sqref)="([^"]*)"/gi, (attribute, name, value) => `${name}="${rangeList(value) || "A1"}"`);
+    tag = tag.replace(/\b(activeCell|topLeftCell)="([A-Z]+)(\d+)"/gi, (_, name, column, row) => `${name}="${column}${compactedRow(plan, Number(row))}"`);
+    if (/^<pane\b/i.test(tag) && /\bstate="frozen(?:Split)?"/i.test(tag)) {
+      tag = tag.replace(/\bySplit="(\d+)"/i, (_, count) => `ySplit="${Number(count) - plan.rows.filter((row) => row <= Number(count)).length}"`);
+    }
+    return tag;
+  });
+  xml = xml.replace(/<rowBreaks\b[^>]*>[\s\S]*?<\/rowBreaks>/gi, (block) => block.replace(/(<brk\b[^>]*\bid=")(\d+)(")/gi, (_, before, row, after) => `${before}${compactedRow(plan, Number(row))}${after}`));
+  for (const [container, child] of [["mergeCells", "mergeCell"], ["dataValidations", "dataValidation"]]) {
+    xml = xml.replace(new RegExp(`<${container}\\b[^>]*>[\\s\\S]*?<\\/${container}>`, "gi"), (block) => {
+      const count = (block.match(new RegExp(`<${child}\\b`, "gi")) || []).length;
+      return count ? block.replace(/\bcount="\d+"/i, `count="${count}"`) : "";
+    });
+  }
+  return xml;
+}
+
+function compactBlankReportRows(zip) {
+  const { paths, workbookEntry, workbookXml } = worksheetPaths(zip);
+  const shared = zipEntry(zip, "xl/sharedStrings.xml");
+  const strings = shared ? (readXmlContent(shared).match(/<si\b[^>]*>[\s\S]*?<\/si>/gi) || [])
+    .map((item) => (item.match(/<t\b[^>]*>[\s\S]*?<\/t>/gi) || []).map((text) => decodeXmlEntities(text.replace(/^<t\b[^>]*>|<\/t>$/gi, ""))).join("")) : [];
+  const plans = new Map();
+  for (const name of REPORT_SHEET_NAMES) {
+    if (!paths.has(name)) continue;
+    const plan = reportRowPlan(zip, paths.get(name), strings);
+    if (plan.rows.length) plans.set(name.toLowerCase(), plan);
+  }
+  if (!plans.size) return;
+  // Former references to a deleted blank cell must still behave as blank,
+  // including in cash flow arithmetic. Use unused cells beyond the helper
+  // sheet's data, rather than produce #REF! or redirect to a now-populated row.
+  const helperPath = paths.get("Dashboard Rules");
+  const helperXml = helperPath ? readXmlContent(zipEntry(zip, helperPath)) : "";
+  const blankColumn = Math.max(1, ...reportCells(helperXml).map((cell) => cellColumnIndex(xmlAttribute(cell, "r")))) + 1;
+  const rewrite = (formula, currentSheet) => mapReportFormulaReferences(formula, (ref, sheet, qualifier) => {
+    const plan = plans.get((sheet || currentSheet).toLowerCase());
+    if (!plan) return qualifier + ref;
+    const moved = compactedRange(ref, plan);
+    if (moved) return qualifier + moved;
+    if (!helperPath) throw new Error("The workbook is missing its blank-cell rule reference.");
+    const ends = ref.split(":").map(reportCellParts);
+    const width = ends[0] && ends[1] ? Math.abs(cellColumnIndex(ends[1].column) - cellColumnIndex(ends[0].column)) + 1 : 1;
+    const height = ends[0] ? Math.abs((ends[1]?.row || ends[0].row) - ends[0].row) + 1 : 1;
+    const first = `$${reportColumnName(blankColumn)}$1`;
+    return `'Dashboard Rules'!${first}${ref.includes(":") ? `:$${reportColumnName(blankColumn + width - 1)}$${height}` : ""}`;
+  });
+  for (const [name, path] of paths) {
+    const entry = zipEntry(zip, path);
+    let xml = readXmlContent(entry);
+    const plan = plans.get(name.toLowerCase());
+    // Shared formulas are relative to their original master. Materialize them
+    // before deleting rows so followers crossing a removed row stay correct.
+    if (plan) xml = expandReportSharedFormulas(xml);
+    xml = xml.replace(/<(f|formula|formula1|formula2)\b(?![^>]*\/>)([^>]*)>([\s\S]*?)<\/\1>/gi, (_, tag, attributes, body) => `<${tag}${attributes}>${encodeXmlText(rewrite(decodeXmlEntities(body), name))}</${tag}>`);
+    if (plan) xml = compactReportWorksheet(xml, plan);
+    writeXmlContent(entry, xml);
+    if (!plan) continue;
+    for (const drawingPath of plan.drawings) {
+      const drawing = zipEntry(zip, drawingPath);
+      writeXmlContent(drawing, readXmlContent(drawing).replace(/(<(?:\w+:)?row>)(\d+)(<\/(?:\w+:)?row>)/gi, (_, before, row, after) => `${before}${compactedRow(plan, Number(row) + 1) - 1}${after}`));
+    }
+    for (const commentPath of plan.comments) {
+      const comment = zipEntry(zip, commentPath);
+      writeXmlContent(comment, readXmlContent(comment).replace(/(<comment\b[^>]*\bref=")([A-Z]+)(\d+)(")/gi, (_, before, column, row, after) => `${before}${column}${compactedRow(plan, Number(row))}${after}`));
+    }
+    for (const vmlPath of relationshipTargets(zip, plan.relPath, "/vmlDrawing")) {
+      const vml = zipEntry(zip, vmlPath);
+      let xml = readXmlContent(vml).replace(/(<x:Row>)(\d+)(<\/x:Row>)/gi, (_, before, row, after) => `${before}${compactedRow(plan, Number(row) + 1) - 1}${after}`);
+      xml = xml.replace(/(<x:Anchor>)([\s\S]*?)(<\/x:Anchor>)/gi, (_, before, anchor, after) => {
+        const values = anchor.trim().split(/\s*,\s*/);
+        for (const index of [2, 6]) values[index] = String(compactedRow(plan, Number(values[index]) + 1) - 1);
+        return before + values.join(", ") + after;
+      });
+      writeXmlContent(vml, xml);
+    }
+  }
+  const sheetNames = workbookSheetNames(workbookXml);
+  writeXmlContent(workbookEntry, workbookXml.replace(/<definedName\b[^>]*>[\s\S]*?<\/definedName>/gi, (entry) => {
+    const opening = entry.match(/^<definedName\b[^>]*>/i)[0];
+    const body = entry.slice(opening.length, -"</definedName>".length);
+    return opening + encodeXmlText(rewrite(decodeXmlEntities(body), definedNameScope(entry, sheetNames))) + "</definedName>";
+  }));
+  const calcChain = zipEntry(zip, "xl/calcChain.xml");
+  if (calcChain) {
+    const byId = new Map();
+    for (const tag of workbookXml.match(/<sheet\b[^>]*\/>/gi) || []) {
+      byId.set(xmlAttribute(tag, "sheetId"), plans.get(xmlAttribute(tag, "name").toLowerCase()));
+    }
+    let sheetId = "";
+    writeXmlContent(calcChain, readXmlContent(calcChain).replace(/<c\b[^>]*\/>/gi, (cell) => {
+      sheetId = xmlAttribute(cell, "i") || sheetId;
+      const plan = byId.get(sheetId);
+      const address = reportCellParts(xmlAttribute(cell, "r"));
+      if (plan && address && plan.removed.has(address.row)) return "";
+      let moved = plan ? cell.replace(/\br="([A-Z]+)(\d+)"/i, (_, column, row) => `r="${column}${compactedRow(plan, Number(row))}"`) : cell;
+      // A removed entry might have carried the next cells' inherited sheet id.
+      moved = moved.replace(/\s+i="[^"]*"/i, "").replace(/\/>$/, ` i="${sheetId}"/>`);
+      return moved;
+    }));
+  }
+}
+
 function worksheetFormulaAddresses(zip, path) {
   const entry = zipEntry(zip, path);
   if (!entry) return new Set();
@@ -2761,6 +3071,8 @@ export function buildRulesWorkbookBuffer(templateBuffer, data, model, exportedAt
         : REPORT_SHEET_NAMES,
     ),
   );
+
+  compactBlankReportRows(zip);
 
   // Keep the template calculation chain, but synchronize its formula-cell
   // membership with the dashboard output. This avoids both a stale-chain
